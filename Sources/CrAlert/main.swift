@@ -314,7 +314,7 @@ func menuIcon(side: CGFloat = 18, alpha: CGFloat = 1) -> NSImage {
 
         NSApp.mainMenu = mainMenu()
         updateIcon()
-        if store.token.isEmpty { store.tab = .settings }
+        if !store.connected { store.tab = .settings }
         store.start()
         showWindow()
     }
@@ -394,9 +394,10 @@ func menuIcon(side: CGFloat = 18, alpha: CGFloat = 1) -> NSImage {
     _ = NSApplication.shared
     Config.persist = false
     let store = AlertStore()
-    store.config = Config(grafanaURL: "https://grafana.example.com",
+    store.config = Config(grafanaURL: "https://grafana.example.com", kumaURL: "https://uptime.example.com",
                           hiddenLabels: "component=noisy-service\nwatchdog=heartbeat")
     store.token = "glsa_example_token"
+    store.kumaKey = "uk1_example_key"
     store.devMode = true
     store.mockReset()
     RunLoop.main.run(until: Date().addingTimeInterval(0.3))

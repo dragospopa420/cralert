@@ -59,22 +59,22 @@ extension Tab {
 extension AlertStore {
     var statusLine: String {
         if devMode { return "developer mode · mock data" }
-        if token.isEmpty { return "not connected" }
+        if !connected { return "not connected" }
         guard let at = updatedAt else { return "connecting…" }
         return "updated \(at.formatted(date: .omitted, time: .standard))"
     }
 
     var statusText: String {
-        if token.isEmpty && !devMode { return "Not connected" }
+        if !connected && !devMode { return "Not connected" }
         if criticalCount > 0 { return "\(criticalCount) critical" }
         if !firing.isEmpty { return "\(firing.count) firing" }
-        if error != nil { return "Can't reach Grafana" }
+        if error != nil { return "Can't connect" }
         return "All clear"
     }
 
     var statusColor: Color {
         if criticalCount > 0 { return T.bad }
-        if !firing.isEmpty || error != nil || (token.isEmpty && !devMode) { return T.warn }
+        if !firing.isEmpty || error != nil || (!connected && !devMode) { return T.warn }
         return T.ok
     }
 
@@ -315,8 +315,8 @@ struct FiringList: View {
     var store: AlertStore
 
     var body: some View {
-        if store.token.isEmpty && !store.devMode {
-            Empty(title: "Not connected", text: "Add a Grafana token to see alerts.") {
+        if !store.connected && !store.devMode {
+            Empty(title: "Not connected", text: "Add Grafana or Uptime Kuma to see alerts.") {
                 PillButton(title: "Open Settings", primary: true) {
                     store.tab = .settings
                     store.openApp()
@@ -325,7 +325,7 @@ struct FiringList: View {
         } else if !store.loaded {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if store.firing.isEmpty {
-            Empty(title: "No alerts firing", text: "Grafana reports nothing active.") {}
+            Empty(title: "No alerts firing", text: "Nothing is firing or down.") {}
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
@@ -384,7 +384,7 @@ struct FiringRow: View {
             }
         }
         .onTapGesture { if let url = alert.url { NSWorkspace.shared.open(url) } }
-        .help(alert.url == nil ? "" : "Open in Grafana")
+        .help(alert.url == nil ? "" : alert.isKuma ? "Open in Uptime Kuma" : "Open in Grafana")
     }
 
     /// Summary, then where it fires, on one line.
@@ -526,6 +526,8 @@ struct SettingsView: View {
     @Bindable var store: AlertStore
     @State private var url = ""
     @State private var token = ""
+    @State private var kumaURL = ""
+    @State private var kumaKey = ""
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
     @State private var pending: Task<Void, Never>?
@@ -544,8 +546,17 @@ struct SettingsView: View {
                         input { TextField(store.config.grafanaURL, text: $store.config.openURL) }
                     }
                 }
+                group("Uptime Kuma") {
+                    row("URL", "Down monitors show as critical alerts. Empty: off.") {
+                        input { TextField("https://uptime.example.com", text: $kumaURL) }
+                    }
+                    Hairline()
+                    row("API key", "From Settings, API Keys in Uptime Kuma. Kept in Keychain.") {
+                        input { SecureField("uk1_…", text: $kumaKey) }
+                    }
+                }
                 group("Alerts") {
-                    row("Check every", "How often Cralert asks Grafana.") {
+                    row("Check every", "How often Cralert asks Grafana and Uptime Kuma.") {
                         number($store.config.pollSeconds, "s", 5...3600)
                     }
                     Hairline()
@@ -625,14 +636,17 @@ struct SettingsView: View {
         .onAppear {
             url = store.config.grafanaURL
             token = store.token
+            kumaURL = store.config.kumaURL
+            kumaKey = store.kumaKey
         }
         // URL and token save once typing pauses, so each keystroke doesn't hit Keychain and Grafana.
-        .onChange(of: [url, token]) {
+        .onChange(of: [url, token, kumaURL, kumaKey]) {
             pending?.cancel()
             pending = Task {
                 try? await Task.sleep(for: .milliseconds(700))
-                guard !Task.isCancelled, !url.isEmpty, url != store.config.grafanaURL || token != store.token else { return }
-                store.save(url: url, token: token)
+                guard !Task.isCancelled else { return }
+                if !url.isEmpty, url != store.config.grafanaURL || token != store.token { store.save(url: url, token: token) }
+                if kumaURL != store.config.kumaURL || kumaKey != store.kumaKey { store.saveKuma(url: kumaURL, key: kumaKey) }
             }
         }
 
@@ -732,10 +746,10 @@ struct RootView: View {
             if let error = store.error {
                 Hairline()
                 ErrorLine(text: error).padding(10)
-            } else if store.token.isEmpty && !store.devMode {
+            } else if !store.connected && !store.devMode {
                 Hairline()
                 HStack {
-                    Text("Add a Grafana token to see alerts.").font(sans(12)).foregroundStyle(T.ink2)
+                    Text("Add Grafana or Uptime Kuma to see alerts.").font(sans(12)).foregroundStyle(T.ink2)
                     Spacer()
                     PillButton(title: "Open Settings", primary: true) {
                         store.tab = .settings

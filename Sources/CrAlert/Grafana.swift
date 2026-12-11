@@ -13,6 +13,7 @@ struct FiringAlert: Identifiable, Equatable {
     var url: URL?
     var labels: [String: String] = [:]  // of its first instance
     var annotations: [String: String] = [:]
+    var isKuma: Bool { labels["source"] == "uptime-kuma" }
 }
 
 struct Episode: Identifiable, Equatable {
@@ -129,10 +130,34 @@ func moveLink(_ url: URL?, to openURL: String) -> URL? {
     return c.url ?? url
 }
 
+/// Uptime Kuma's /metrics as alerts: one critical alert per monitor that is down (status 0).
+/// Up, pending and maintenance monitors are left out. `since` holds when each was first seen down.
+func kumaAlerts(_ metrics: String, base: URL, since: [String: Date], now: Date) -> [GrafanaAlert] {
+    metrics.split(whereSeparator: \.isNewline).compactMap { line -> GrafanaAlert? in
+        guard line.hasPrefix("monitor_status{"), let end = line.lastIndex(of: "}"),
+              line[line.index(after: end)...].split(separator: " ").first == "0" else { return nil }
+        var l: [String: String] = [:]
+        for m in line[..<end].matches(of: #/(\w+)="((?:[^"\\]|\\.)*)"/#) {
+            l[String(m.1)] = String(m.2).replacing(#/\\(.)/#) { $0.1 == "n" ? "\n" : String($0.1) }
+        }
+        // Uptime Kuma sends "null" for fields a monitor type doesn't have.
+        func known(_ k: String) -> String? { l[k].flatMap { $0 == "null" || $0.isEmpty ? nil : $0 } }
+        let id = "kuma-" + (known("monitor_id") ?? known("monitor_name") ?? "?")
+        let target = known("monitor_url")
+            ?? [known("monitor_hostname"), known("monitor_port")].compactMap { $0 }.joined(separator: ":")
+        l.merge(["alertname": known("monitor_name") ?? "?", "severity": "critical",
+                 "__alert_rule_uid__": id, "source": "uptime-kuma"]) { _, new in new }
+        return GrafanaAlert(labels: l, annotations: ["summary": target.isEmpty ? "Down" : "\(target) is down"],
+                            startsAt: since[id] ?? now,
+                            generatorURL: known("monitor_id").map { base.appending(path: "dashboard/\($0)").absoluteString })
+    }
+}
+
 /// Every setting, saved as one JSON value in UserDefaults.
 struct Config: Codable, Equatable {
     var grafanaURL = ""
     var openURL = ""  // empty: links open on grafanaURL
+    var kumaURL = ""  // empty: no Uptime Kuma
     var pollSeconds = 15
     var historyHours = 48
     var popupSeconds = 10
@@ -176,7 +201,7 @@ extension Config {
         let d = Config()
         func v<T: Decodable>(_ k: CodingKeys, _ def: T) -> T { ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? def }
         self.init(grafanaURL: v(.grafanaURL, d.grafanaURL), openURL: v(.openURL, d.openURL),
-                  pollSeconds: v(.pollSeconds, d.pollSeconds), historyHours: v(.historyHours, d.historyHours),
+                  kumaURL: v(.kumaURL, d.kumaURL), pollSeconds: v(.pollSeconds, d.pollSeconds), historyHours: v(.historyHours, d.historyHours),
                   popupSeconds: v(.popupSeconds, d.popupSeconds), popupWarnings: v(.popupWarnings, d.popupWarnings),
                   fireSound: v(.fireSound, d.fireSound), resolveSound: v(.resolveSound, d.resolveSound),
                   hiddenLabels: v(.hiddenLabels, d.hiddenLabels), whereLabels: v(.whereLabels, d.whereLabels),
@@ -216,21 +241,37 @@ enum Grafana {
     }
 }
 
+enum Kuma {
+    /// The /metrics text. The API key goes as the basic-auth password; no key, no auth header.
+    static func metrics(_ base: URL, key: String) async throws -> String {
+        var req = URLRequest(url: base.appending(path: "metrics"), timeoutInterval: 10)
+        if !key.isEmpty { req.setValue("Basic " + Data(":\(key)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization") }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            throw GrafanaError(errorDescription: [401, 403].contains(code)
+                ? "Uptime Kuma rejected the API key (HTTP \(code))" : "Uptime Kuma /metrics: HTTP \(code)")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
 enum Keychain {
-    static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                       kSecAttrService as String: "dev.cralert.app",
-                                       kSecAttrAccount as String: "grafana-token"]
-    static func get() -> String {
-        var q = query
+    static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "dev.cralert.app",
+         kSecAttrAccount as String: account]
+    }
+    static func get(_ account: String = "grafana-token") -> String {
+        var q = query(account)
         q[kSecReturnData as String] = true
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return "" }
         return String(decoding: d, as: UTF8.self)
     }
-    static func set(_ value: String) {
-        SecItemDelete(query as CFDictionary)
+    static func set(_ value: String, _ account: String = "grafana-token") {
+        SecItemDelete(query(account) as CFDictionary)
         guard !value.isEmpty else { return }
-        var q = query
+        var q = query(account)
         q[kSecValueData as String] = Data(value.utf8)
         SecItemAdd(q as CFDictionary, nil)
     }
@@ -249,6 +290,11 @@ enum Keychain {
     @ObservationIgnored private var savedTask: Task<Void, Never>?
     @ObservationIgnored private var historyAt = Date.distantPast
     var token = Keychain.get()
+    var kumaKey = Keychain.get("kuma-key")
+    // Each source's last good answer, so one failing doesn't drop the other's alerts or fake resolves.
+    @ObservationIgnored private var grafanaAlerts: [GrafanaAlert] = []
+    @ObservationIgnored private var kumaDown: [GrafanaAlert] = []
+    @ObservationIgnored private var kumaSince: [String: Date] = [:]  // monitor uid -> first poll that saw it down
 
     @ObservationIgnored var onFired: ([FiringAlert]) -> Void = { _ in }
     @ObservationIgnored var onResolved: ([FiringAlert]) -> Void = { _ in }
@@ -258,6 +304,7 @@ enum Keychain {
     @ObservationIgnored private var lastNotable: [String: FiringAlert]?
 
     var criticalCount: Int { firing.filter { $0.severity == "critical" }.count }
+    var connected: Bool { !token.isEmpty || !config.kumaURL.isEmpty }
 
     func save(url: String, token: String) {
         config.grafanaURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -268,17 +315,26 @@ enum Keychain {
         Task { await refresh() }
     }
 
+    func saveKuma(url: String, key: String) {
+        config.kumaURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        kumaKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        Keychain.set(kumaKey, "kuma-key")
+        flashSaved()
+        lastNotable = nil
+        Task { await refresh() }
+    }
+
     func openLink(_ url: URL?) -> URL? { moveLink(url, to: config.openURL) }
 
     /// What "Copy for agent" puts on the clipboard: the prompt, then everything known about the alert.
     func agentContext(_ a: FiringAlert) -> String {
-        var lines = [config.agentPrompt, "", "Grafana alert: \(a.name)",
+        var lines = [config.agentPrompt, "", "\(a.isKuma ? "Uptime Kuma monitor down" : "Grafana alert"): \(a.name)",
                      "Severity: \(a.severity.isEmpty ? "none" : a.severity)",
                      "State: firing for \(duration(Date().timeIntervalSince(a.since))), since \(a.since.ISO8601Format())"]
         if a.count > 1 { lines.append("Instances firing: \(a.count)") }
         if !a.whereList.isEmpty { lines.append("Where: \(a.whereList.joined(separator: ", "))") }
         for (k, v) in a.annotations.sorted(by: { $0.key < $1.key }) where !v.isEmpty { lines.append("\(k): \(v)") }
-        if let url = openLink(a.url) { lines.append("Grafana: \(url.absoluteString)") }
+        if let url = a.url { lines.append("\(a.isKuma ? "Uptime Kuma" : "Grafana"): \(url.absoluteString)") }
         lines.append("Labels:")
         lines += a.labels.sorted { $0.key < $1.key }.map { "  \($0.key)=\($0.value)" }
         return lines.joined(separator: "\n")
@@ -321,15 +377,48 @@ enum Keychain {
         #if DEV
         if devMode {
             apply(alerts: mockAlerts, changes: mockChanges, at: Date())
+            if error != nil { error = nil }
             onUpdate()
             return
         }
         #endif
-        guard !loading, !token.isEmpty else { return }
-        guard let base = URL(string: config.grafanaURL), base.scheme != nil else { error = "Bad Grafana URL"; return }
+        guard !loading, connected else { return }
         loading = true
         defer { loading = false; onUpdate() }
         let now = Date()
+        var errors: [String] = []
+        var changes: [StateChange]?
+        var answered = false
+
+        if token.isEmpty {
+            grafanaAlerts = []
+        } else if let base = URL(string: config.grafanaURL), base.scheme != nil {
+            do {
+                (grafanaAlerts, changes) = try await fetchGrafana(base, now: now, full: full)
+                answered = true
+            } catch { errors.append(error.localizedDescription) }
+        } else {
+            errors.append("Bad Grafana URL")
+        }
+
+        if config.kumaURL.isEmpty {
+            kumaDown = []
+        } else if let base = URL(string: config.kumaURL), base.scheme != nil {
+            do {
+                kumaDown = kumaAlerts(try await Kuma.metrics(base, key: kumaKey), base: base, since: kumaSince, now: now)
+                kumaSince = Dictionary(kumaDown.map { ($0.labels["__alert_rule_uid__"]!, $0.startsAt) }) { a, _ in a }
+                answered = true
+            } catch { errors.append(error.localizedDescription) }
+        } else {
+            errors.append("Bad Uptime Kuma URL")
+        }
+
+        if answered && !devMode { apply(alerts: grafanaAlerts + kumaDown, changes: changes, at: now) }
+        let e = errors.isEmpty ? nil : errors.joined(separator: " · ")
+        if error != e { error = e }
+    }
+
+    private func fetchGrafana(_ base: URL, now: Date, full: Bool) async throws -> ([GrafanaAlert], [StateChange]?) {
         let token = token
         let needHistory = full || now.timeIntervalSince(historyAt) >= 60
         let hours = config.historyHours
@@ -341,31 +430,30 @@ enum Keychain {
                 "to": String(Int64(now.timeIntervalSince1970 * 1000)),
             ], token: token)
         }
-        do {
-            async let alerts: [GrafanaAlert] = Grafana.get(
-                base, "/api/alertmanager/grafana/api/v2/alerts",
-                ["active": "true", "silenced": "false", "inhibited": "false"], token: token)
-            // ponytail: ~2k state changes per 48h today; past 10k the oldest drop off.
-            async let changes = fetchChanges()
-            let (a, c) = try await (alerts, changes)
-            if c != nil { historyAt = now }
-            if !devMode { apply(alerts: a, changes: c, at: now) }
-        } catch {
-            self.error = error.localizedDescription
-        }
+        async let alerts: [GrafanaAlert] = Grafana.get(
+            base, "/api/alertmanager/grafana/api/v2/alerts",
+            ["active": "true", "silenced": "false", "inhibited": "false"], token: token)
+        // ponytail: ~2k state changes per 48h today; past 10k the oldest drop off.
+        async let changes = fetchChanges()
+        let (a, c) = try await (alerts, changes)
+        if c != nil { historyAt = now }
+        return (a, c)
     }
 
     /// Shows a poll's data and fires popups for what changed since the last one.
     private func apply(alerts: [GrafanaAlert], changes: [StateChange]?, at now: Date) {
         let rules = config.rules
         // Assign only on change: each set re-renders every view that reads it.
-        let f = groupFiring(alerts, rules: rules).map { var a = $0; a.url = openLink(a.url); return a }
+        let f = groupFiring(alerts, rules: rules).map { a in
+            var a = a
+            if !a.isKuma { a.url = openLink(a.url) }
+            return a
+        }
         if f != firing { firing = f }
         if let changes {
             let h = episodes(changes, rules: rules)
             if h != history { history = h }
         }
-        if error != nil { error = nil }
         if !loaded { loaded = true }
         updatedAt = now
         // Critical alerts pop up; warnings too when the setting says so.
@@ -538,5 +626,23 @@ func selfTest() {
     precondition(moveLink(link, to: "")?.absoluteString == link?.absoluteString)
     precondition(moveLink(link, to: "https://grafana.example.com")?.absoluteString
                  == "https://grafana.example.com/alerting/grafana/abc/view?orgId=1")
+
+    let kuma = URL(string: "https://kuma.example.com")!
+    let metrics = """
+        # HELP monitor_status Monitor Status (1 = UP, 0= DOWN, 2= PENDING, 3= MAINTENANCE)
+        monitor_status{monitor_id="1",monitor_name="API",monitor_type="http",monitor_url="https://api.example.com/health",monitor_hostname="null",monitor_port="null"} 1
+        monitor_status{monitor_id="5",monitor_name="DB \\"main\\"",monitor_type="port",monitor_url="null",monitor_hostname="10.0.0.9",monitor_port="5432"} 0
+        monitor_status{monitor_id="7",monitor_name="Web",monitor_type="http",monitor_url="https://example.com",monitor_hostname="null",monitor_port="null"} 0
+        monitor_status{monitor_id="8",monitor_name="Pending",monitor_type="http",monitor_url="null",monitor_hostname="null",monitor_port="null"} 2
+        monitor_response_time{monitor_id="5",monitor_name="DB"} 0
+        """
+    let down = kumaAlerts(metrics, base: kuma, since: ["kuma-7": t0], now: t0 + 60)
+    precondition(down.count == 2, "kuma: \(down)")
+    precondition(down[0].labels["alertname"] == "DB \"main\"" && down[0].labels["severity"] == "critical"
+                 && down[0].annotations?["summary"] == "10.0.0.9:5432 is down" && down[0].startsAt == t0 + 60
+                 && down[0].generatorURL == "https://kuma.example.com/dashboard/5", "kuma: \(down[0])")
+    precondition(down[1].annotations?["summary"] == "https://example.com is down" && down[1].startsAt == t0)
+    let kg = groupFiring(down)
+    precondition(kg.count == 2 && kg.allSatisfy(\.isKuma))
     print("selftest ok")
 }
